@@ -98,7 +98,7 @@ impl AgentTool for ListFilesTool {
             )));
         }
 
-        let mut cmd = Command::new("find");
+        let mut cmd = Command::new(crate::tools::unix_bin("find"));
         // A path starting with `-` would be read as a `find` expression.
         cmd.arg(not_an_option(io_path));
         cmd.args(["-maxdepth", &max_depth.to_string()]);

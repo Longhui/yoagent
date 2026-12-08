@@ -119,10 +119,12 @@ impl AgentTool for SearchTool {
 
         // Try ripgrep first, fall back to grep
         let (cmd_name, args) = if on_path("rg") {
-            build_rg_args(pattern, &io_path, include, case_sensitive)
+            let (_, args) = build_rg_args(pattern, &io_path, include, case_sensitive);
+            (std::path::PathBuf::from("rg"), args)
         } else {
             tracing::debug!("search: no rg on PATH, using grep");
-            build_grep_args(pattern, &io_path, include, case_sensitive)
+            let (_, args) = build_grep_args(pattern, &io_path, include, case_sensitive);
+            (crate::tools::unix_bin("grep"), args)
         };
 
         let mut cmd = Command::new(&cmd_name);
