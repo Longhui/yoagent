@@ -2,7 +2,11 @@
 //!
 //! Features:
 //!   - Interactive REPL with multi-turn conversation
+//!   - Conversation memory: the history is saved per working directory and
+//!     restored on the next start (`--no-memory` disables it)
 //!   - All built-in tools (bash, read/write/edit files, search, list)
+//!   - Web search (`web_search`) when `SEARXNG_URL` points at a SearXNG
+//!     instance — see `examples/support/web_search.rs` and `LMSTUDIO.md`
 //!   - Streaming text output with colored tool feedback
 //!   - Token usage after each turn
 //!
@@ -24,8 +28,8 @@
 //!
 //! Commands:
 //!   /quit, /exit    Exit the agent
-//!   /clear          Clear conversation history
-//!   /model <name>   Switch model mid-session
+//!   /clear          Clear the conversation and delete the saved session
+//!   /model <name>   Switch model mid-session (the history is kept)
 
 use std::io::{self, BufRead, Write};
 use yoagent::agent::Agent;
@@ -33,6 +37,10 @@ use yoagent::provider::ModelConfig;
 use yoagent::skills::SkillSet;
 use yoagent::tools::default_tools;
 use yoagent::*;
+
+mod support;
+
+use support::web_search::WebSearchTool;
 
 // ANSI color helpers
 const RESET: &str = "\x1b[0m";
@@ -42,6 +50,11 @@ const GREEN: &str = "\x1b[32m";
 const YELLOW: &str = "\x1b[33m";
 const CYAN: &str = "\x1b[36m";
 const RED: &str = "\x1b[31m";
+
+/// How many recent messages the startup recap shows.
+const RECAP_MESSAGES: usize = 10;
+/// Longest recap line, in characters.
+const RECAP_CHARS: usize = 100;
 
 const SYSTEM_PROMPT: &str = r#"You are a coding assistant working in the user's terminal.
 You have access to the filesystem and shell. Be direct and concise.
@@ -86,16 +99,29 @@ fn print_stats(stats: &SessionStats) {
 
 #[tokio::main]
 async fn main() {
-    // yoagent bundles no prices. Fetch models.dev's now (one request); a
-    // failed fetch installs nothing, and costs are then left out. For rates
-    // of your own, install a table with `prices::global::install_override`
-    // or point `YOAGENT_PRICES` at a file.
-    let live =
-        yoagent::provider::prices::enable_live(&yoagent::provider::PriceSource::ModelsDev).await;
-    if let Some(e) = live.origin.fetch_error().filter(|_| live.is_unavailable()) {
-        eprintln!("note: no prices ({e}); costs will not be shown");
-    }
     let args: Vec<String> = std::env::args().collect();
+
+    // Local configs (`--api-url` gateways, `--provider ollama`) are unpriced
+    // by construction, so skip the price fetch: it cannot price them and used
+    // to make every local start wait out the fetch timeout. For hosted
+    // providers, yoagent bundles no prices — fetch models.dev's (one request);
+    // a failed fetch installs nothing and costs are then left out. For rates
+    // of your own, install a table with `prices::global::install_override` or
+    // point `YOAGENT_PRICES` at a file.
+    let local_endpoint = args.iter().any(|a| a == "--api-url")
+        || args
+            .iter()
+            .position(|a| a == "--provider")
+            .and_then(|i| args.get(i + 1))
+            .is_some_and(|provider| provider == "ollama");
+    if !local_endpoint {
+        let live =
+            yoagent::provider::prices::enable_live(&yoagent::provider::PriceSource::ModelsDev)
+                .await;
+        if let Some(e) = live.origin.fetch_error().filter(|_| live.is_unavailable()) {
+            eprintln!("note: no prices ({e}); costs will not be shown");
+        }
+    }
 
     let api_url = args
         .iter()
@@ -136,6 +162,10 @@ async fn main() {
         .and_then(|i| args.get(i + 1))
         .cloned()
         .unwrap_or_else(|| default_model.into());
+    let mut current_model = model.clone();
+
+    // The session file is per working directory; `--no-memory` opts out.
+    let memory_enabled = !args.iter().any(|a| a == "--no-memory");
 
     // Collect --skills directories (can be specified multiple times)
     let skill_dirs: Vec<String> = args
@@ -154,7 +184,17 @@ async fn main() {
     let mut agent = build_agent(&api_url, &provider_name, &model, api_key.as_deref())
         .with_system_prompt(SYSTEM_PROMPT)
         .with_skills(skills.clone())
-        .with_tools(default_tools());
+        .with_tools(coding_tools());
+
+    // Resume this directory's conversation, if one was saved.
+    let memory = support::session_memory::SessionFile::from_env(memory_enabled);
+    let mut restored = 0usize;
+    if let Some(mem) = &memory {
+        if let Some(messages) = mem.load() {
+            restored = messages.len();
+            agent = agent.with_messages(messages);
+        }
+    }
 
     // Ctrl+C at the prompt exits. During a run it stops the run instead
     // (the event loop below aborts it): commands `bash` started are in their
@@ -180,9 +220,34 @@ async fn main() {
         println!("{DIM}  skills: {} loaded{RESET}", skills.len());
     }
     println!(
-        "{DIM}  cwd:   {}{RESET}\n",
+        "{DIM}  cwd:   {}{RESET}",
         std::env::current_dir().unwrap().display()
     );
+    match &memory {
+        Some(mem) if restored > 0 => println!(
+            "{DIM}  memory: {restored} message(s) restored from {}{RESET}",
+            mem.path().display()
+        ),
+        Some(mem) => println!("{DIM}  memory: {} (new){RESET}", mem.path().display()),
+        None => println!("{DIM}  memory: off{RESET}"),
+    }
+    println!();
+
+    // Show what was restored before the first prompt, so a resumed session
+    // reads as a continuation rather than a blank screen.
+    let recap = recent_conversation(agent.messages(), RECAP_MESSAGES);
+    if !recap.is_empty() {
+        println!("{DIM}  recent conversation (last {}):{RESET}", recap.len());
+        for (is_user, text) in &recap {
+            let who = if *is_user {
+                format!("{GREEN}you{RESET}")
+            } else {
+                format!("{CYAN}assistant{RESET}")
+            };
+            println!("  {who}: {text}");
+        }
+        println!();
+    }
 
     let stdin = io::stdin();
     let mut lines = stdin.lock().lines();
@@ -197,7 +262,10 @@ async fn main() {
             _ => break,
         };
 
-        let input = line.trim();
+        // `trim_start_matches('\u{feff}')`: PowerShell 5.1 piped input starts
+        // each line with a UTF-8 BOM, which would otherwise turn `/clear`
+        // into an ordinary prompt and store the BOM in the history.
+        let input = line.trim().trim_start_matches('\u{feff}');
         if input.is_empty() {
             continue;
         }
@@ -207,16 +275,27 @@ async fn main() {
             "/quit" | "/exit" => break,
             "/clear" => {
                 agent.clear_messages();
+                if let Some(mem) = &memory {
+                    if let Err(e) = mem.clear() {
+                        eprintln!(
+                            "{DIM}  memory: cannot clear {}: {e}{RESET}",
+                            mem.path().display()
+                        );
+                    }
+                }
                 println!("{DIM}  (conversation cleared){RESET}\n");
                 continue;
             }
             s if s.starts_with("/model ") => {
                 let new_model = s.trim_start_matches("/model ").trim();
+                let history = agent.messages().to_vec();
                 agent = build_agent(&api_url, &provider_name, new_model, api_key.as_deref())
                     .with_system_prompt(SYSTEM_PROMPT)
                     .with_skills(skills.clone())
-                    .with_tools(default_tools());
-                println!("{DIM}  (switched to {new_model}, conversation cleared){RESET}\n");
+                    .with_tools(coding_tools())
+                    .with_messages(history);
+                current_model = new_model.to_string();
+                println!("{DIM}  (switched to {new_model}, conversation kept){RESET}\n");
                 continue;
             }
             _ => {}
@@ -338,6 +417,16 @@ async fn main() {
                 _ => {}
             }
         }
+        // Join the run so `messages()` holds its output, then persist the
+        // turn. This runs while `running` is still true, so a Ctrl+C cannot
+        // exit the process mid-write; saving every turn is also what makes
+        // Ctrl+C at the prompt (a bare `exit`) lossless.
+        agent.finish().await;
+        if let Some(mem) = &memory {
+            if let Err(e) = mem.save(agent.messages(), &current_model) {
+                eprintln!("{DIM}  memory: save failed: {e}{RESET}");
+            }
+        }
         running.store(false, std::sync::atomic::Ordering::SeqCst);
 
         if in_text {
@@ -362,6 +451,19 @@ fn build_agent(
         Some(key) => agent.with_api_key(key),
         None => agent,
     }
+}
+
+/// The CLI's tool set: the built-in coding tools, plus `web_search` when a
+/// SearXNG instance is configured (`SEARXNG_URL`; see `LMSTUDIO.md`).
+fn coding_tools() -> Vec<Box<dyn AgentTool>> {
+    let mut tools = default_tools();
+    if std::env::var("SEARXNG_URL").is_ok_and(|url| !url.trim().is_empty()) {
+        match WebSearchTool::from_env() {
+            Ok(tool) => tools.push(Box::new(tool)),
+            Err(message) => eprintln!("{DIM}  web search disabled: {message}{RESET}"),
+        }
+    }
+    tools
 }
 
 /// Select the config for the requested provider/URL and build an agent from
@@ -408,6 +510,56 @@ fn make_provider_agent(provider: &str, model: &str) -> Agent {
         }
     };
     Agent::from_config(config)
+}
+
+/// Up to `limit` user/assistant messages with visible text, oldest first.
+fn recent_conversation(messages: &[AgentMessage], limit: usize) -> Vec<(bool, String)> {
+    let mut out = Vec::new();
+    for message in messages.iter().rev() {
+        let (is_user, content) = match message {
+            AgentMessage::Llm(Message::User { content, .. }) => (true, content),
+            AgentMessage::Llm(Message::Assistant { content, .. }) => (false, content),
+            _ => continue,
+        };
+        let Some(text) = recap_text(content) else {
+            continue;
+        };
+        // Compaction summaries and loop markers are not conversation.
+        if is_user && is_loop_injected(&text) {
+            continue;
+        }
+        out.push((is_user, text));
+        if out.len() == limit {
+            break;
+        }
+    }
+    out.reverse();
+    out
+}
+
+/// One line for the startup recap: text blocks only, whitespace collapsed and
+/// cut to [`RECAP_CHARS`] characters.
+fn recap_text(content: &[Content]) -> Option<String> {
+    let text: Vec<&str> = content
+        .iter()
+        .filter_map(|block| match block {
+            Content::Text { text } if !text.trim().is_empty() => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    if text.is_empty() {
+        return None;
+    }
+    let flat = text
+        .join(" ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut out = truncate(&flat, RECAP_CHARS).to_string();
+    if out.len() < flat.len() {
+        out.push('…');
+    }
+    Some(out)
 }
 
 fn truncate(s: &str, max: usize) -> &str {

@@ -1,4 +1,5 @@
-//! Shared by the `extension_*` examples (not an example itself).
+//! Shared by the examples (not an example itself): the `extension_*` checks,
+//! plus the SearXNG-backed `web_search` tool used by `cli` and `web_search`.
 //!
 //! Every example runs offline by default on a scripted `MockProvider`, and
 //! then checks its own result: a regression makes `cargo run --example …`
@@ -10,6 +11,9 @@
 //! Live mode is opt-in rather than keyed off the environment alone, so a
 //! machine that happens to export a key never spends money by surprise.
 #![allow(dead_code)] // each example uses a different subset
+
+pub mod session_memory;
+pub mod web_search;
 
 use std::sync::{Arc, OnceLock};
 use tokio::sync::mpsc;
