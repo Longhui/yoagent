@@ -1,0 +1,15 @@
+# 本地 LM Studio（OpenAI 兼容接口）配置 —— 由 yoagent.cmd / yoagent.ps1 读取。
+# 想换模型或端口，改这里即可，无需动脚本。
+
+[server]
+# LM Studio Developer -> Local Server 显示的地址，注意带 /v1。
+api_url = "http://localhost:1234/v1"
+
+[model]
+# 与 `GET /v1/models` 返回的 id 一致（LM Studio 界面上的模型名）。
+# 本机可选：qwen3-8b、qwen3-0.6b、qwen2.5-72b-instruct、google/gemma-4-31b 等。
+id = "qwen3-8b"
+
+[cli]
+# 可选：额外加载的 skills 目录（相对本文件），留空视为不加载。
+# skills = "./skills"
