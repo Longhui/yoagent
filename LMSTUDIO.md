@@ -104,14 +104,22 @@ id = "qwen3-8b"
 REPL 会多出这个工具；`yoagent` 会自动探测 `http://127.0.0.1:8080`
 并在可用时设置它。
 
-本机已用 Docker 启动一个 SearXNG（只绑定 `127.0.0.1:8080`，配置在
-`%LOCALAPPDATA%\yoagent-searxng\settings.yml`）：
+SearXNG 由脚本管理（只绑定 `127.0.0.1:8080`，配置在
+`%LOCALAPPDATA%\yoagent-searxng\settings.yml`，缺失时脚本会自动生成）。
+`searxng` 命令安装在 `%USERPROFILE%\bin\searxng.cmd`，任意目录可用：
 
 ```powershell
-docker ps --filter name=yoagent-searxng    # 查看状态
-docker stop yoagent-searxng                 # 停止
-docker start yoagent-searxng                # 启动
+searxng            # 启动（幂等：首次创建配置和容器，已运行只做就绪检查）
+searxng status     # 查看状态和是否可访问
+searxng stop       # 停止
+searxng restart    # 重启
+searxng logs       # 最近 100 行日志
 ```
+
+安装位置：`%USERPROFILE%\bin\searxng.cmd` + `%USERPROFILE%\bin\searxng.ps1`。
+仓库里的 `searxng.ps1` 是源文件，存在时优先使用（编辑后立即生效）；仓库不在或
+`YOAGENT_HOME` 指向无效路径时，自动使用 bin 目录里的副本。首次创建容器需要拉取
+`searxng/searxng` 镜像；脚本会先检查本地镜像。
 
 SearXNG 必须开启 JSON 输出（上面的配置里已包含）：
 
